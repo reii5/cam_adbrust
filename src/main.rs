@@ -1,8 +1,11 @@
 #![windows_subsystem = "windows"]
 
+mod mf_decoder;
+
+use mf_decoder::MfDecoder;
 use std::env;
 use std::ffi::CString;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::os::windows::process::CommandExt;
@@ -58,7 +61,7 @@ struct SharedMemHeader {
 const DATA_OFFSET: usize = std::mem::offset_of!(SharedMemHeader, _data);
 const MAP_SIZE: usize = std::mem::size_of::<SharedMemHeader>() + MAX_SHARED_IMAGE_SIZE;
 
-static CHILDREN: Mutex<(Option<Child>, Option<Child>)> = Mutex::new((None, None));
+static CHILDREN: Mutex<Option<Child>> = Mutex::new(None);
 static THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static EXIT: AtomicBool = AtomicBool::new(false);
@@ -75,16 +78,6 @@ struct Config {
     height: usize,
     fps: u32,
     rotate: u8,
-}
-
-impl Config {
-    fn out_dims(&self) -> (usize, usize) {
-        if self.rotate % 2 == 1 {
-            (self.height, self.width)
-        } else {
-            (self.width, self.height)
-        }
-    }
 }
 
 fn load_config() -> Config {
@@ -118,10 +111,27 @@ struct SharedMem {
 }
 
 impl SharedMem {
-    unsafe fn publish(&self, frame: &[u8], cfg: Config) {
+    unsafe fn publish(&self, frame: &[u8], out_w: usize, out_h: usize) -> Result<(), String> {
+        let expected = out_w
+            .checked_mul(out_h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| format!("Overflow dimensi frame: {out_w}x{out_h}"))?;
+        if frame.len() != expected {
+            return Err(format!(
+                "Ukuran buffer frame tidak cocok: {} byte (harus {} byte untuk {out_w}x{out_h})",
+                frame.len(),
+                expected
+            ));
+        }
+        if expected > MAX_SHARED_IMAGE_SIZE {
+            return Err(format!(
+                "Frame melebihi MAX_SHARED_IMAGE_SIZE: {} > {}",
+                expected, MAX_SHARED_IMAGE_SIZE
+            ));
+        }
+
         WaitForSingleObject(self.h_mutex, INFINITE);
 
-        let (out_w, out_h) = cfg.out_dims();
         let header = self.header as *mut SharedMemHeader;
         let pixel_buf = self.pixels as *mut u8;
         (*header).max_size = MAX_SHARED_IMAGE_SIZE as u32;
@@ -133,11 +143,12 @@ impl SharedMem {
         (*header).mirror_mode = 0;
         (*header).timeout = 1000;
 
-        ptr::copy_nonoverlapping(frame.as_ptr(), pixel_buf, frame.len());
+        ptr::copy_nonoverlapping(frame.as_ptr(), pixel_buf, expected);
 
         ReleaseMutex(self.h_mutex);
         SetEvent(self.h_sent);
         WaitForSingleObject(self.h_want, 0);
+        Ok(())
     }
 }
 
@@ -164,10 +175,7 @@ fn show_error(msg: &str) {
 
 fn kill_children() {
     if let Ok(mut children) = CHILDREN.lock() {
-        if let Some(child) = children.0.as_mut() {
-            let _ = child.kill();
-        }
-        if let Some(child) = children.1.as_mut() {
+        if let Some(child) = children.as_mut() {
             let _ = child.kill();
         }
     }
@@ -189,15 +197,8 @@ fn pkill_scrcpy(adb: &Path, device: &str) {
 }
 
 fn stop_children(adb: &Path, device: &str) {
-    let children = CHILDREN
-        .lock()
-        .map(|mut c| (c.0.take(), c.1.take()))
-        .unwrap_or((None, None));
-    if let Some(mut ffmpeg) = children.1 {
-        let _ = ffmpeg.kill();
-        let _ = ffmpeg.wait();
-    }
-    if let Some(mut server) = children.0 {
+    let server = CHILDREN.lock().ok().and_then(|mut c| c.take());
+    if let Some(mut server) = server {
         let _ = server.kill();
         let _ = server.wait();
     }
@@ -336,9 +337,77 @@ fn connect_ready(gen: u64, port: u16, timeout: Duration) -> Option<(TcpStream, V
     None
 }
 
+fn drain_tcp_and_flush(
+    tcp_stream: &mut TcpStream,
+    decoder: &mut MfDecoder,
+    chunk: &mut [u8],
+    mut last_n: usize,
+) -> Result<bool, String> {
+    const READ_TIMEOUT: Duration = Duration::from_millis(50);
+    const COALESCE_TIMEOUT: Duration = Duration::from_millis(3);
+    let mut eof = false;
+
+    // Kuras seluruh byte yang sudah tersedia di socket tanpa blocking.
+    if tcp_stream.set_nonblocking(true).is_ok() {
+        for _ in 0..32 {
+            match tcp_stream.read(chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(m) => {
+                    last_n = m;
+                    decoder.feed(&chunk[..m])?;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => {
+                    let _ = tcp_stream.set_nonblocking(false);
+                    let _ = tcp_stream.set_read_timeout(Some(READ_TIMEOUT));
+                    return Err(format!("Gagal membaca stream H.264: {e}"));
+                }
+            }
+        }
+        let _ = tcp_stream.set_nonblocking(false);
+        let _ = tcp_stream.set_read_timeout(Some(READ_TIMEOUT));
+    }
+
+    // Jika trailing slice adalah IDR atau ukuran bacaan tepat di batas chunk besar,
+    // tunggu singkat agar fragmen lanjutan dari USB/ADB terkumpul sebelum flush AU.
+    if !eof
+        && (decoder.has_trailing_idr()
+            || (last_n >= 16 * 1024 && last_n % 4096 == 0 && decoder.has_trailing_vcl()))
+    {
+        let _ = tcp_stream.set_read_timeout(Some(COALESCE_TIMEOUT));
+        for _ in 0..16 {
+            match tcp_stream.read(chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(m) => {
+                    decoder.feed(&chunk[..m])?;
+                    if m < 4096 && !decoder.has_trailing_idr() {
+                        break;
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => {
+                    let _ = tcp_stream.set_read_timeout(Some(READ_TIMEOUT));
+                    return Err(format!("Gagal membaca stream H.264: {e}"));
+                }
+            }
+        }
+        let _ = tcp_stream.set_read_timeout(Some(READ_TIMEOUT));
+    }
+
+    if !eof {
+        decoder.flush_current_au();
+    }
+    Ok(eof)
+}
+
 fn run_worker(
     adb: PathBuf,
-    ffmpeg_path: PathBuf,
     scrcpy_server: PathBuf,
     scrcpy_ver: String,
     sm: SharedMem,
@@ -358,7 +427,7 @@ fn run_worker(
             cfg.width,
             cfg.height,
             cfg.fps,
-            cfg.rotate * 90
+            u16::from(cfg.rotate) * 90
         ));
 
         while session_active(gen) {
@@ -418,13 +487,14 @@ fn run_worker(
                 .status();
 
             // 2. Jalankan scrcpy-server langsung di HP (tanpa jendela di PC, raw H.264 stream)
+            let requested_max_size = cfg.width.max(cfg.height);
             let server_cmd = format!(
                 "CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server {} \
                 video_source=camera camera_facing={} max_size={} max_fps={} \
                 video_bit_rate=4000000 audio=false control=false raw_stream=true tunnel_forward=true send_dummy_byte=false",
                 scrcpy_ver,
                 if cfg.front { "front" } else { "back" },
-                cfg.width.max(cfg.height),
+                requested_max_size,
                 cfg.fps
             );
 
@@ -442,7 +512,7 @@ fn run_worker(
                     continue;
                 }
             };
-            CHILDREN.lock().unwrap().0 = Some(server);
+            *CHILDREN.lock().unwrap() = Some(server);
 
             log(format!(
                 "Menghubungkan ke stream kamera HP (kamera: {})...",
@@ -457,106 +527,123 @@ fn run_worker(
                 }
             };
 
-            // 3. Jalankan FFmpeg untuk decode raw H.264 dari stdin ke rawvideo RGBA
-            let base = format!("scale={}:{},format=rgba,vflip", cfg.width, cfg.height);
-            let vf = match cfg.rotate {
-                1 => format!("{base},transpose=1"),
-                2 => format!("{base},hflip,vflip"),
-                3 => format!("{base},transpose=2"),
-                _ => base,
-            };
-            let mut ffmpeg = match cmd(&ffmpeg_path)
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "warning",
-                    "-nostats",
-                    "-flags",
-                    "low_delay",
-                    "-analyzeduration",
-                    "1000000",
-                    "-probesize",
-                    "1000000",
-                    "-f",
-                    "h264",
-                    "-i",
-                    "pipe:0",
-                    "-vf",
-                    &vf,
-                    "-pix_fmt",
-                    "rgba",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => child,
+            // 3. Decode raw H.264 native dengan Windows Media Foundation
+            let mut decoder = match MfDecoder::new() {
+                Ok(decoder) => decoder,
                 Err(e) => {
-                    log(format!("Gagal menjalankan ffmpeg: {e}"));
+                    log(format!("Gagal inisialisasi decoder WMF: {e}"));
                     stop_children(&adb, &device);
                     wait_reconnect(gen, &mut attempt, 2);
                     continue;
                 }
             };
-
-            let mut ffmpeg_in = ffmpeg.stdin.take().expect("Gagal membuka stdin FFmpeg");
-            let mut ffmpeg_out = ffmpeg.stdout.take().expect("Gagal membuka stdout FFmpeg");
-            CHILDREN.lock().unwrap().1 = Some(ffmpeg);
-
-            // Thread terpisah: pompa raw H.264 dari TCP socket langsung ke stdin FFmpeg
-            thread::spawn(move || {
-                let initial_len = initial_bytes.len();
-                if let Err(e) = ffmpeg_in.write_all(&initial_bytes) {
-                    log(format!("TCP -> FFmpeg gagal mengirim {} byte awal: {e}", initial_len));
-                    return;
-                }
-                match io::copy(&mut tcp_stream, &mut ffmpeg_in) {
-                    Ok(n) => log(format!(
-                        "TCP -> FFmpeg selesai, total byte terkirim: {}",
-                        initial_len as u64 + n
-                    )),
-                    Err(e) => log(format!("TCP -> FFmpeg error: {e}")),
-                }
-            });
-
-            let frame_bytes = cfg.width * cfg.height * 4;
-            let mut frame = vec![0u8; frame_bytes];
+            decoder.set_fps(cfg.fps);
+            let _ = tcp_stream.set_nodelay(true);
+            let _ = tcp_stream.set_read_timeout(Some(Duration::from_millis(50)));
             let mut frame_count: u64 = 0;
+            let mut last_logged_dims: Option<(usize, usize, usize, usize)> = None;
+            let mut stream_error: Option<String> = None;
+            let mut chunk = vec![0u8; 128 * 1024];
 
-            log("Streaming aktif (Headless Direct TCP)! Cek WhatsApp Web ('Unity Video Capture').");
+            log(format!(
+                "Streaming aktif (WMF Native Decoder, {})! Cek WhatsApp Web ('Unity Video Capture').",
+                decoder.low_latency_status()
+            ));
+            let initial_len = initial_bytes.len();
+            if let Err(e) = decoder.feed(&initial_bytes) {
+                stream_error = Some(e);
+            } else if let Err(e) =
+                drain_tcp_and_flush(&mut tcp_stream, &mut decoder, &mut chunk, initial_len)
+            {
+                log(e);
+                stop_children(&adb, &device);
+                wait_reconnect(gen, &mut attempt, 2);
+                continue;
+            }
 
-            // 4. Kirim frame ke Shared Memory UnityCapture
-            while session_active(gen) {
-                match ffmpeg_out.read_exact(&mut frame) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                        log("FFmpeg berhenti: stdout EOF (stream H.264 terputus).");
-                        break;
+            while stream_error.is_none() && session_active(gen) {
+                match decoder.decode_latest(cfg.rotate) {
+                    Ok(Some(frame)) => {
+                        if !session_active(gen) {
+                            break;
+                        }
+                        if frame_count == 0 {
+                            attempt = 0;
+                        }
+                        let dims = (
+                            frame.src_width,
+                            frame.src_height,
+                            frame.out_width,
+                            frame.out_height,
+                        );
+                        if last_logged_dims != Some(dims) {
+                            log(format!(
+                                "[DIM] scrcpy diminta max_size={} (menu {}x{}, rotasi={}°) | frame decoder aktual={}x{} | SharedMem header={}x{} (bytes={})",
+                                requested_max_size,
+                                cfg.width,
+                                cfg.height,
+                                u16::from(cfg.rotate) * 90,
+                                frame.src_width,
+                                frame.src_height,
+                                frame.out_width,
+                                frame.out_height,
+                                frame.data.len()
+                            ));
+                            last_logged_dims = Some(dims);
+                        }
+                        if let Err(e) =
+                            unsafe { sm.publish(frame.data, frame.out_width, frame.out_height) }
+                        {
+                            stream_error = Some(e);
+                            break;
+                        }
+                        frame_count += 1;
+                        if frame_count == 1 {
+                            log("Frame pertama berhasil dikirim ke Unity Video Capture!");
+                        }
                     }
+                    Ok(None) => {}
                     Err(e) => {
-                        log(format!("FFmpeg berhenti: gagal membaca frame: {e}"));
+                        stream_error = Some(e);
                         break;
                     }
                 }
                 if !session_active(gen) {
                     break;
                 }
-                if frame_count == 0 {
-                    attempt = 0;
+                match tcp_stream.read(&mut chunk) {
+                    Ok(0) => {
+                        log("Stream H.264 terputus (EOF).");
+                        break;
+                    }
+                    Ok(n) => {
+                        if let Err(e) = decoder.feed(&chunk[..n]) {
+                            stream_error = Some(e);
+                            continue;
+                        }
+                        match drain_tcp_and_flush(&mut tcp_stream, &mut decoder, &mut chunk, n) {
+                            Ok(true) => {
+                                log("Stream H.264 terputus (EOF).");
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                log(e);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                        decoder.flush_current_au();
+                    }
+                    Err(e) => {
+                        log(format!("Gagal membaca stream H.264: {e}"));
+                        break;
+                    }
                 }
-
-                unsafe {
-                    sm.publish(&frame, cfg);
-                }
-
-                frame_count += 1;
-                if frame_count == 1 {
-                    log("Frame pertama berhasil dikirim ke Unity Video Capture!");
-                }
+            }
+            if let Some(e) = stream_error {
+                log(format!("Decoder WMF error: {e}"));
             }
 
             stop_children(&adb, &device);
@@ -691,13 +778,6 @@ fn main() {
         Some(path) => path,
         None => {
             show_error("adb.exe tidak ditemukan di folder aplikasi maupun PATH.");
-            return;
-        }
-    };
-    let ffmpeg_path = match find_tool("ffmpeg.exe") {
-        Some(path) => path,
-        None => {
-            show_error("ffmpeg.exe tidak ditemukan di folder aplikasi maupun PATH.");
             return;
         }
     };
@@ -873,7 +953,7 @@ fn main() {
         }
     })));
 
-    let worker = thread::spawn(move || run_worker(adb, ffmpeg_path, scrcpy_server, scrcpy_ver, sm));
+    let worker = thread::spawn(move || run_worker(adb, scrcpy_server, scrcpy_ver, sm));
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
