@@ -693,6 +693,7 @@ impl MfDecoder {
         &mut self,
         dxgi_buf: &IMFDXGIBuffer,
         rotate: u8,
+        mirror: bool,
     ) -> Result<(usize, usize), String> {
         let mut raw_tex: *mut c_void = ptr::null_mut();
         unsafe {
@@ -792,6 +793,7 @@ impl MfDecoder {
                 crop_w,
                 crop_h,
                 rotate,
+                mirror,
             )
         };
 
@@ -806,6 +808,7 @@ impl MfDecoder {
         &mut self,
         sample: &IMFSample,
         rotate: u8,
+        mirror: bool,
     ) -> Result<(usize, usize), String> {
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }
             .map_err(|e| format!("ConvertToContiguousBuffer gagal: {e}"))?;
@@ -838,6 +841,7 @@ impl MfDecoder {
                 src_w,
                 src_h,
                 rotate,
+                mirror,
             )
         } else {
             Err(format!(
@@ -855,7 +859,11 @@ impl MfDecoder {
     /// Proses seluruh AU yang menunggu, kuras semua output decoder sampai
     /// MF_E_TRANSFORM_NEED_MORE_INPUT, lalu konversi hanya frame NV12 paling baru
     /// ke buffer RGBA yang di-reuse dengan mengikuti resolusi aktual decoder.
-    pub fn decode_latest(&mut self, rotate: u8) -> Result<Option<DecodedFrame<'_>>, String> {
+    pub fn decode_latest(
+        &mut self,
+        rotate: u8,
+        mirror: bool,
+    ) -> Result<Option<DecodedFrame<'_>>, String> {
         let mut latest: Option<IMFSample> = None;
 
         if self.output_ready {
@@ -885,8 +893,8 @@ impl MfDecoder {
         };
 
         let (src_w, src_h) = match dxgi_buf {
-            Some(buf) => self.convert_dxgi_sample(&buf, rotate)?,
-            None => self.convert_sysmem_sample(&sample, rotate)?,
+            Some(buf) => self.convert_dxgi_sample(&buf, rotate, mirror)?,
+            None => self.convert_sysmem_sample(&sample, rotate, mirror)?,
         };
 
         let (out_width, out_height) = if rotate % 2 == 1 {
@@ -995,6 +1003,7 @@ fn convert_nv12_region_into(
     dst_w: usize,
     dst_h: usize,
     rotate: u8,
+    mirror: bool,
 ) -> Result<(), String> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return Err("Dimensi video tidak valid.".to_string());
@@ -1029,13 +1038,20 @@ fn convert_nv12_region_into(
     if src_w == dst_w && src_h == dst_h {
         let row_bytes = out_w * 4;
         match rotate {
-            0 => {
+            0 | 2 => {
+                // rotate=0 vflip baris (sy menurun), rotate=2 membalik baris (sy menaik).
+                // mirror membalik urutan horizontal output.
+                let flip_x = (rotate == 2) ^ mirror;
                 for oy in 0..dst_h {
-                    let sy = off_y + (dst_h - 1 - oy);
+                    let sy = if rotate == 0 {
+                        off_y + (dst_h - 1 - oy)
+                    } else {
+                        off_y + oy
+                    };
                     let y_row = &y_plane[sy * src_stride + off_x..sy * src_stride + off_x + dst_w];
                     let uv_row_base = (sy >> 1) * src_stride;
                     let out_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
-                    if off_x & 1 == 0 {
+                    if !flip_x && (off_x & 1 == 0) {
                         let uv_row = &uv_plane[uv_row_base + off_x..];
                         let pairs = dst_w / 2;
                         for px in 0..pairs {
@@ -1052,24 +1068,7 @@ fn convert_nv12_region_into(
                             let di = sx * 4;
                             write_rgba(&mut out_row[di..di + 4], y_row[sx], r_uv, g_uv, b_uv);
                         }
-                    } else {
-                        for ox in 0..dst_w {
-                            let uv_i = uv_row_base + (((off_x + ox) >> 1) * 2);
-                            let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
-                            let di = ox * 4;
-                            write_rgba(&mut out_row[di..di + 4], y_row[ox], r_uv, g_uv, b_uv);
-                        }
-                    }
-                }
-                return Ok(());
-            }
-            2 => {
-                for oy in 0..dst_h {
-                    let sy = off_y + oy;
-                    let y_row = &y_plane[sy * src_stride + off_x..sy * src_stride + off_x + dst_w];
-                    let uv_row_base = (sy >> 1) * src_stride;
-                    let out_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
-                    if (off_x & 1 == 0) && (dst_w & 1 == 0) {
+                    } else if flip_x && (off_x & 1 == 0) && (dst_w & 1 == 0) {
                         let uv_row = &uv_plane[uv_row_base + off_x..];
                         let pairs = dst_w / 2;
                         for px in 0..pairs {
@@ -1094,7 +1093,7 @@ fn convert_nv12_region_into(
                         }
                     } else {
                         for ox in 0..dst_w {
-                            let sx = dst_w - 1 - ox;
+                            let sx = if flip_x { dst_w - 1 - ox } else { ox };
                             let uv_i = uv_row_base + (((off_x + sx) >> 1) * 2);
                             let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
                             let di = ox * 4;
@@ -1104,9 +1103,13 @@ fn convert_nv12_region_into(
                 }
                 return Ok(());
             }
-            1 => {
+            1 | 3 => {
                 // Tiling 16x16 dengan reuse chroma 2x2 agar ramah cache dan hemat 75% hitung UV.
+                // rotate=1: x=sy, y=sx; rotate=3: x=dst_h-1-sy, y=dst_w-1-sx.
+                // mirror membalik kolom horizontal output (dst_x = out_w - 1 - x).
                 const TILE: usize = 16;
+                let rev_x = (rotate == 3) ^ mirror;
+                let rev_y = rotate == 3;
                 if (off_x & 1 == 0) && (off_y & 1 == 0) && (dst_w & 1 == 0) && (dst_h & 1 == 0) {
                     let mut sy0 = 0;
                     while sy0 < dst_h {
@@ -1116,73 +1119,23 @@ fn convert_nv12_region_into(
                             let sx_end = (sx0 + TILE).min(dst_w);
                             let mut sy = sy0;
                             while sy < sy_end {
+                                let (ox0, ox1) = if rev_x {
+                                    let x = dst_h - 1 - sy;
+                                    (x, x - 1)
+                                } else {
+                                    (sy, sy + 1)
+                                };
                                 let y0_row = &y_plane[(off_y + sy) * src_stride + off_x..];
                                 let y1_row = &y_plane[(off_y + sy + 1) * src_stride + off_x..];
                                 let uv_row = &uv_plane[((off_y + sy) >> 1) * src_stride + off_x..];
                                 let mut sx = sx0;
                                 while sx < sx_end {
-                                    let (r_uv, g_uv, b_uv) = uv_deltas(uv_row[sx], uv_row[sx + 1]);
-                                    let di00 = (sx * out_w + sy) * 4;
-                                    let di01 = di00 + 4;
-                                    let di10 = di00 + row_bytes;
-                                    let di11 = di10 + 4;
-                                    write_rgba(&mut out[di00..di00 + 4], y0_row[sx], r_uv, g_uv, b_uv);
-                                    write_rgba(&mut out[di01..di01 + 4], y1_row[sx], r_uv, g_uv, b_uv);
-                                    write_rgba(&mut out[di10..di10 + 4], y0_row[sx + 1], r_uv, g_uv, b_uv);
-                                    write_rgba(&mut out[di11..di11 + 4], y1_row[sx + 1], r_uv, g_uv, b_uv);
-                                    sx += 2;
-                                }
-                                sy += 2;
-                            }
-                            sx0 += TILE;
-                        }
-                        sy0 += TILE;
-                    }
-                } else {
-                    let mut sy0 = 0;
-                    while sy0 < dst_h {
-                        let sy_end = (sy0 + TILE).min(dst_h);
-                        let mut sx0 = 0;
-                        while sx0 < dst_w {
-                            let sx_end = (sx0 + TILE).min(dst_w);
-                            for sy in sy0..sy_end {
-                                let abs_y = off_y + sy;
-                                let y_row = &y_plane[abs_y * src_stride + off_x..];
-                                let uv_row_base = (abs_y >> 1) * src_stride;
-                                for sx in sx0..sx_end {
-                                    let uv_i = uv_row_base + (((off_x + sx) >> 1) * 2);
-                                    let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
-                                    let di = (sx * out_w + sy) * 4;
-                                    write_rgba(&mut out[di..di + 4], y_row[sx], r_uv, g_uv, b_uv);
-                                }
-                            }
-                            sx0 += TILE;
-                        }
-                        sy0 += TILE;
-                    }
-                }
-                return Ok(());
-            }
-            3 => {
-                const TILE: usize = 16;
-                if (off_x & 1 == 0) && (off_y & 1 == 0) && (dst_w & 1 == 0) && (dst_h & 1 == 0) {
-                    let mut sy0 = 0;
-                    while sy0 < dst_h {
-                        let sy_end = (sy0 + TILE).min(dst_h);
-                        let mut sx0 = 0;
-                        while sx0 < dst_w {
-                            let sx_end = (sx0 + TILE).min(dst_w);
-                            let mut sy = sy0;
-                            while sy < sy_end {
-                                let ox0 = dst_h - 1 - sy;
-                                let ox1 = ox0 - 1;
-                                let y0_row = &y_plane[(off_y + sy) * src_stride + off_x..];
-                                let y1_row = &y_plane[(off_y + sy + 1) * src_stride + off_x..];
-                                let uv_row = &uv_plane[((off_y + sy) >> 1) * src_stride + off_x..];
-                                let mut sx = sx0;
-                                while sx < sx_end {
-                                    let oy0 = dst_w - 1 - sx;
-                                    let oy1 = oy0 - 1;
+                                    let (oy0, oy1) = if rev_y {
+                                        let y = dst_w - 1 - sx;
+                                        (y, y - 1)
+                                    } else {
+                                        (sx, sx + 1)
+                                    };
                                     let (r_uv, g_uv, b_uv) = uv_deltas(uv_row[sx], uv_row[sx + 1]);
                                     let di00 = (oy0 * out_w + ox0) * 4;
                                     let di01 = (oy0 * out_w + ox1) * 4;
@@ -1209,11 +1162,11 @@ fn convert_nv12_region_into(
                             let sx_end = (sx0 + TILE).min(dst_w);
                             for sy in sy0..sy_end {
                                 let abs_y = off_y + sy;
-                                let ox = dst_h - 1 - sy;
+                                let ox = if rev_x { dst_h - 1 - sy } else { sy };
                                 let y_row = &y_plane[abs_y * src_stride + off_x..];
                                 let uv_row_base = (abs_y >> 1) * src_stride;
                                 for sx in sx0..sx_end {
-                                    let oy = dst_w - 1 - sx;
+                                    let oy = if rev_y { dst_w - 1 - sx } else { sx };
                                     let uv_i = uv_row_base + (((off_x + sx) >> 1) * 2);
                                     let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
                                     let di = (oy * out_w + ox) * 4;
@@ -1256,7 +1209,7 @@ fn convert_nv12_region_into(
                 let uv_row_base = (sy >> 1) * src_stride;
                 let out_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
                 for ox in 0..out_w {
-                    let sx = x_lut[ox];
+                    let sx = x_lut[if mirror { out_w - 1 - ox } else { ox }];
                     let uv_i = uv_row_base + (((off_x + sx) >> 1) * 2);
                     let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
                     let di = ox * 4;
@@ -1270,7 +1223,8 @@ fn convert_nv12_region_into(
                 let uv_x = ((off_x + sx) >> 1) * 2;
                 let out_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
                 for ox in 0..out_w {
-                    let sy = off_y + y_lut[dst_h - 1 - ox];
+                    let src_x = if mirror { out_w - 1 - ox } else { ox };
+                    let sy = off_y + y_lut[dst_h - 1 - src_x];
                     let y = y_plane[sy * src_stride + off_x + sx];
                     let uv_i = (sy >> 1) * src_stride + uv_x;
                     let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
@@ -1286,7 +1240,8 @@ fn convert_nv12_region_into(
                 let uv_row_base = (sy >> 1) * src_stride;
                 let out_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
                 for ox in 0..out_w {
-                    let sx = x_lut[dst_w - 1 - ox];
+                    let src_x = if mirror { out_w - 1 - ox } else { ox };
+                    let sx = x_lut[dst_w - 1 - src_x];
                     let uv_i = uv_row_base + (((off_x + sx) >> 1) * 2);
                     let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
                     let di = ox * 4;
@@ -1300,7 +1255,8 @@ fn convert_nv12_region_into(
                 let uv_x = ((off_x + sx) >> 1) * 2;
                 let out_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
                 for ox in 0..out_w {
-                    let sy = off_y + y_lut[ox];
+                    let src_x = if mirror { out_w - 1 - ox } else { ox };
+                    let sy = off_y + y_lut[src_x];
                     let y = y_plane[sy * src_stride + off_x + sx];
                     let uv_i = (sy >> 1) * src_stride + uv_x;
                     let (r_uv, g_uv, b_uv) = uv_deltas(uv_plane[uv_i], uv_plane[uv_i + 1]);
@@ -1325,6 +1281,7 @@ mod tests {
         dst_w: usize,
         dst_h: usize,
         rotate: u8,
+        mirror: bool,
     ) -> Result<Vec<u8>, String> {
         let mut cache = ConvertCache::default();
         convert_nv12_region_into(
@@ -1339,6 +1296,7 @@ mod tests {
             dst_w,
             dst_h,
             rotate,
+            mirror,
         )?;
         Ok(cache.rgba_buf)
     }
@@ -1355,7 +1313,7 @@ mod tests {
             *v = 128;
         }
 
-        let f0 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 0).unwrap();
+        let f0 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 0, false).unwrap();
         let gray = |p: usize| f0[p * 4];
         let expect = |yv: u8| ((298 * (yv as i32 - 16) + 128) >> 8).clamp(0, 255) as u8;
         // vflip: baris atas output berasal dari baris bawah sumber.
@@ -1364,7 +1322,7 @@ mod tests {
         assert_eq!(gray(2), expect(16));
         assert_eq!(gray(3), expect(100));
 
-        let f1 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 1).unwrap();
+        let f1 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 1, false).unwrap();
         let g1 = |x: usize, y: usize| f1[(y * 2 + x) * 4];
         // rotate 90° clockwise: kiri-bawah input -> kiri-atas output.
         assert_eq!(g1(0, 0), gray(2));
@@ -1372,10 +1330,23 @@ mod tests {
         assert_eq!(g1(0, 1), gray(3));
         assert_eq!(g1(1, 1), gray(1));
 
-        let f2 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 2).unwrap();
+        let f2 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 2, false).unwrap();
         assert_eq!(f2[0], f0[12]);
-        let f3 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 3).unwrap();
+        let f3 = convert_nv12(&src, stride, src_w, src_h, 2, 2, 3, false).unwrap();
         assert_eq!(f3[0], f0[4]);
+
+        // Verifikasi mirror (flip horizontal) untuk semua rotasi 0/90/180/270.
+        for rot in 0..4u8 {
+            let normal = convert_nv12(&src, stride, src_w, src_h, 2, 2, rot, false).unwrap();
+            let mirrored = convert_nv12(&src, stride, src_w, src_h, 2, 2, rot, true).unwrap();
+            for row in 0..2usize {
+                for col in 0..2usize {
+                    let ni = (row * 2 + col) * 4;
+                    let mi = (row * 2 + (1 - col)) * 4;
+                    assert_eq!(&mirrored[mi..mi + 4], &normal[ni..ni + 4], "rot={rot}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1406,6 +1377,7 @@ mod tests {
             4,
             2,
             0,
+            false,
         )
         .unwrap();
         let expect = |yv: u8| ((298 * (yv as i32 - 16) + 128) >> 8).clamp(0, 255) as u8;
@@ -1504,14 +1476,14 @@ mod tests {
         let mut frames = 0usize;
         for chunk in data.chunks(4096) {
             decoder.feed(chunk).unwrap();
-            while let Some(frame) = decoder.decode_latest(0).unwrap() {
+            while let Some(frame) = decoder.decode_latest(0, false).unwrap() {
                 assert_eq!(frame.data.len(), frame.out_width * frame.out_height * 4);
                 assert!(frame.data.iter().any(|b| *b != 0));
                 frames += 1;
             }
         }
         decoder.flush_current_au();
-        if let Some(frame) = decoder.decode_latest(0).unwrap() {
+        if let Some(frame) = decoder.decode_latest(0, false).unwrap() {
             assert_eq!(frame.data.len(), frame.out_width * frame.out_height * 4);
             assert!(frame.data.iter().any(|b| *b != 0));
             frames += 1;

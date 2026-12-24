@@ -70,6 +70,7 @@ static FRONT: AtomicBool = AtomicBool::new(false);
 static RES_1080: AtomicBool = AtomicBool::new(false);
 static FPS_60: AtomicBool = AtomicBool::new(false);
 static ROTATE: AtomicU8 = AtomicU8::new(0);
+static MIRROR: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct Config {
@@ -562,7 +563,8 @@ fn run_worker(
             }
 
             while stream_error.is_none() && session_active(gen) {
-                match decoder.decode_latest(cfg.rotate) {
+                let mirror = MIRROR.load(Ordering::Relaxed);
+                match decoder.decode_latest(cfg.rotate, mirror) {
                     Ok(Some(frame)) => {
                         if !session_active(gen) {
                             break;
@@ -658,7 +660,17 @@ fn run_worker(
     log("Worker stream berhenti.");
 }
 
-fn make_icon() -> Icon {
+fn load_tray_icon() -> Icon {
+    match Icon::from_resource(1, None) {
+        Ok(icon) => icon,
+        Err(e) => {
+            log(format!("Gagal memuat icon resource executable (ID 1): {e}; memakai fallback."));
+            make_fallback_icon()
+        }
+    }
+}
+
+fn make_fallback_icon() -> Icon {
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     for y in 0..SIZE {
@@ -749,6 +761,15 @@ fn handle_menu_event(id: &str) {
             if ROTATE.swap(3, Ordering::SeqCst) != 3 {
                 apply_config_change();
             }
+        }
+        "mirror" => {
+            let mirror = !MIRROR.load(Ordering::SeqCst);
+            MIRROR.store(mirror, Ordering::SeqCst);
+            log(if mirror {
+                "Mirror (Flip Horizontal) aktif."
+            } else {
+                "Mirror (Flip Horizontal) nonaktif."
+            });
         }
         "quit" => {
             EXIT.store(true, Ordering::SeqCst);
@@ -908,6 +929,14 @@ fn main() {
     )
     .unwrap();
 
+    let mirror_item = CheckMenuItem::with_id(
+        "mirror",
+        "Mirror (Flip Horizontal)",
+        true,
+        MIRROR.load(Ordering::SeqCst),
+        no_accel,
+    );
+
     let sep1 = PredefinedMenuItem::separator();
     let sep2 = PredefinedMenuItem::separator();
     let quit_item = MenuItem::with_id("quit", "Keluar", true, no_accel);
@@ -920,6 +949,7 @@ fn main() {
         &res_menu,
         &fps_menu,
         &rot_menu,
+        &mirror_item,
         &sep2,
         &quit_item,
     ])
@@ -927,7 +957,7 @@ fn main() {
 
     let tray = match TrayIconBuilder::new()
         .with_tooltip("cam_adb - Unity Video Capture")
-        .with_icon(make_icon())
+        .with_icon(load_tray_icon())
         .with_menu(Box::new(menu))
         .build()
     {
@@ -982,6 +1012,7 @@ fn main() {
         rot90_item.set_checked(rot == 1);
         rot180_item.set_checked(rot == 2);
         rot270_item.set_checked(rot == 3);
+        mirror_item.set_checked(MIRROR.load(Ordering::SeqCst));
 
         if EXIT.load(Ordering::SeqCst) {
             break;
