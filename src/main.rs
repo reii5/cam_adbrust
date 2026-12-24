@@ -87,6 +87,26 @@ fn stop_children(adb: &Path, device: &str) {
     pkill_scrcpy(adb, device);
 }
 
+fn sleep_interruptible(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !STOP.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(100)));
+    }
+}
+
+fn wait_reconnect(attempt: &mut u32, wait_secs: u64) {
+    *attempt += 1;
+    eprintln!(
+        "Reconnect dalam {wait_secs} detik (percobaan ke-{})...",
+        *attempt
+    );
+    sleep_interruptible(Duration::from_secs(wait_secs));
+}
+
 fn exe_dir() -> Option<PathBuf> {
     env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
@@ -218,16 +238,7 @@ fn main() {
         }
     };
     let scrcpy_ver = detect_scrcpy_version(&scrcpy_server);
-    let device = match detect_device(&adb) {
-        Some(serial) => serial,
-        None => {
-            eprintln!("Tidak ada perangkat ADB berstatus 'device'. Aktifkan USB Debugging dan hubungkan HP.");
-            return;
-        }
-    };
-    println!("Perangkat ADB terdeteksi: {device}");
 
-    pkill_scrcpy(&adb, &device);
     unsafe {
         SetConsoleCtrlHandler(Some(ctrl_handler), 1);
     }
@@ -279,208 +290,230 @@ fn main() {
             scrcpy_ver, WIDTH, HEIGHT
         );
 
-        // 1. Push scrcpy-server ke HP & setup ADB forward
-        let push_ok = Command::new(&adb)
-            .args([
-                "-s",
-                device.as_str(),
-                "push",
-                &scrcpy_server.to_string_lossy(),
-                "/data/local/tmp/scrcpy-server.jar",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !push_ok {
-            eprintln!("Gagal push scrcpy-server ke HP.");
-            UnmapViewOfFile(view);
-            CloseHandle(h_map);
-            CloseHandle(h_want);
-            CloseHandle(h_sent);
-            CloseHandle(h_mutex);
-            return;
-        }
-
-        let _ = Command::new(&adb)
-            .args([
-                "-s",
-                device.as_str(),
-                "forward",
-                &format!("tcp:{PORT}"),
-                "localabstract:scrcpy",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .status();
-
-        // 2. Jalankan scrcpy-server langsung di HP (tanpa jendela di PC, raw H.264 stream)
-        let server_cmd = format!(
-            "CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server {} \
-            video_source=camera camera_facing={} max_size={} max_fps=30 \
-            video_bit_rate=4000000 audio=false control=false raw_stream=true tunnel_forward=true send_dummy_byte=false",
-            scrcpy_ver, facing, WIDTH
-        );
-
-        let server = match Command::new(&adb)
-            .args(["-s", device.as_str(), "shell", &server_cmd])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) => {
-                eprintln!("Gagal menjalankan scrcpy-server di HP: {e}");
-                pkill_scrcpy(&adb, &device);
-                UnmapViewOfFile(view);
-                CloseHandle(h_map);
-                CloseHandle(h_want);
-                CloseHandle(h_sent);
-                CloseHandle(h_mutex);
-                return;
-            }
-        };
-        CHILDREN.lock().unwrap().0 = Some(server);
-
-        println!("Menghubungkan ke stream kamera HP (kamera: {})...", facing);
-        let (mut tcp_stream, initial_bytes) = match connect_ready(PORT, Duration::from_secs(30)) {
-            Some(v) => v,
-            None => {
-                stop_children(&adb, &device);
-                UnmapViewOfFile(view);
-                CloseHandle(h_map);
-                CloseHandle(h_want);
-                CloseHandle(h_sent);
-                CloseHandle(h_mutex);
-                return;
-            }
-        };
-
-        // 3. Jalankan FFmpeg untuk decode raw H.264 dari stdin ke rawvideo RGBA
-        let vf = format!("scale={}:{},format=rgba,vflip", WIDTH, HEIGHT);
-        let mut ffmpeg = match Command::new(&ffmpeg_path)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-                "-nostats",
-                "-flags",
-                "low_delay",
-                "-analyzeduration",
-                "1000000",
-                "-probesize",
-                "1000000",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-vf",
-                &vf,
-                "-pix_fmt",
-                "rgba",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) => {
-                eprintln!("Gagal menjalankan ffmpeg: {e}");
-                stop_children(&adb, &device);
-                UnmapViewOfFile(view);
-                CloseHandle(h_map);
-                CloseHandle(h_want);
-                CloseHandle(h_sent);
-                CloseHandle(h_mutex);
-                return;
-            }
-        };
-
-        let mut ffmpeg_in = ffmpeg.stdin.take().expect("Gagal membuka stdin FFmpeg");
-        let mut ffmpeg_out = ffmpeg.stdout.take().expect("Gagal membuka stdout FFmpeg");
-        CHILDREN.lock().unwrap().1 = Some(ffmpeg);
-
-        // Thread terpisah: pompa raw H.264 dari TCP socket langsung ke stdin FFmpeg
-        thread::spawn(move || {
-            let initial_len = initial_bytes.len();
-            if let Err(e) = ffmpeg_in.write_all(&initial_bytes) {
-                eprintln!("TCP -> FFmpeg gagal mengirim {} byte awal: {e}", initial_len);
-                return;
-            }
-            match io::copy(&mut tcp_stream, &mut ffmpeg_in) {
-                Ok(n) => eprintln!(
-                    "TCP -> FFmpeg selesai, total byte terkirim: {}",
-                    initial_len as u64 + n
-                ),
-                Err(e) => eprintln!("TCP -> FFmpeg error: {e}"),
-            }
-        });
-
+        let mut attempt: u32 = 0;
+        let mut active_device: Option<String> = None;
         let mut frame = vec![0u8; FRAME_BYTES];
-        let mut frame_count: u64 = 0;
-        let started = Instant::now();
 
-        println!("Streaming aktif (Headless Direct TCP)! Cek WhatsApp Web ('Unity Video Capture').");
-        println!("Tekan Ctrl+C di terminal ini untuk berhenti.");
-
-        // 4. Kirim frame ke Shared Memory UnityCapture
         while !STOP.load(Ordering::SeqCst) {
-            match ffmpeg_out.read_exact(&mut frame) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                    eprintln!("FFmpeg berhenti: stdout EOF (stream H.264 terputus).");
+            let device = match detect_device(&adb) {
+                Some(serial) => serial,
+                None => {
+                    attempt += 1;
+                    eprintln!(
+                        "Tidak ada perangkat ADB berstatus 'device' (percobaan ke-{attempt}). \
+                        Aktifkan USB Debugging dan hubungkan HP."
+                    );
+                    eprintln!("Reconnect dalam 3 detik...");
+                    sleep_interruptible(Duration::from_secs(3));
+                    continue;
+                }
+            };
+            println!("Perangkat ADB terdeteksi: {device}");
+            active_device = Some(device.clone());
+
+            pkill_scrcpy(&adb, &device);
+
+            // 1. Push scrcpy-server ke HP & setup ADB forward
+            let push_ok = Command::new(&adb)
+                .args([
+                    "-s",
+                    device.as_str(),
+                    "push",
+                    &scrcpy_server.to_string_lossy(),
+                    "/data/local/tmp/scrcpy-server.jar",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if !push_ok {
+                eprintln!("Gagal push scrcpy-server ke HP.");
+                stop_children(&adb, &device);
+                wait_reconnect(&mut attempt, 2);
+                continue;
+            }
+
+            let _ = Command::new(&adb)
+                .args([
+                    "-s",
+                    device.as_str(),
+                    "forward",
+                    &format!("tcp:{PORT}"),
+                    "localabstract:scrcpy",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .status();
+
+            // 2. Jalankan scrcpy-server langsung di HP (tanpa jendela di PC, raw H.264 stream)
+            let server_cmd = format!(
+                "CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server {} \
+                video_source=camera camera_facing={} max_size={} max_fps=30 \
+                video_bit_rate=4000000 audio=false control=false raw_stream=true tunnel_forward=true send_dummy_byte=false",
+                scrcpy_ver, facing, WIDTH
+            );
+
+            let server = match Command::new(&adb)
+                .args(["-s", device.as_str(), "shell", &server_cmd])
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    eprintln!("Gagal menjalankan scrcpy-server di HP: {e}");
+                    stop_children(&adb, &device);
+                    wait_reconnect(&mut attempt, 2);
+                    continue;
+                }
+            };
+            CHILDREN.lock().unwrap().0 = Some(server);
+
+            println!("Menghubungkan ke stream kamera HP (kamera: {})...", facing);
+            let (mut tcp_stream, initial_bytes) = match connect_ready(PORT, Duration::from_secs(30)) {
+                Some(v) => v,
+                None => {
+                    stop_children(&adb, &device);
+                    wait_reconnect(&mut attempt, 2);
+                    continue;
+                }
+            };
+
+            // 3. Jalankan FFmpeg untuk decode raw H.264 dari stdin ke rawvideo RGBA
+            let vf = format!("scale={}:{},format=rgba,vflip", WIDTH, HEIGHT);
+            let mut ffmpeg = match Command::new(&ffmpeg_path)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "warning",
+                    "-nostats",
+                    "-flags",
+                    "low_delay",
+                    "-analyzeduration",
+                    "1000000",
+                    "-probesize",
+                    "1000000",
+                    "-f",
+                    "h264",
+                    "-i",
+                    "pipe:0",
+                    "-vf",
+                    &vf,
+                    "-pix_fmt",
+                    "rgba",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    eprintln!("Gagal menjalankan ffmpeg: {e}");
+                    stop_children(&adb, &device);
+                    wait_reconnect(&mut attempt, 2);
+                    continue;
+                }
+            };
+
+            let mut ffmpeg_in = ffmpeg.stdin.take().expect("Gagal membuka stdin FFmpeg");
+            let mut ffmpeg_out = ffmpeg.stdout.take().expect("Gagal membuka stdout FFmpeg");
+            CHILDREN.lock().unwrap().1 = Some(ffmpeg);
+
+            // Thread terpisah: pompa raw H.264 dari TCP socket langsung ke stdin FFmpeg
+            thread::spawn(move || {
+                let initial_len = initial_bytes.len();
+                if let Err(e) = ffmpeg_in.write_all(&initial_bytes) {
+                    eprintln!("TCP -> FFmpeg gagal mengirim {} byte awal: {e}", initial_len);
+                    return;
+                }
+                match io::copy(&mut tcp_stream, &mut ffmpeg_in) {
+                    Ok(n) => eprintln!(
+                        "TCP -> FFmpeg selesai, total byte terkirim: {}",
+                        initial_len as u64 + n
+                    ),
+                    Err(e) => eprintln!("TCP -> FFmpeg error: {e}"),
+                }
+            });
+
+            let mut frame_count: u64 = 0;
+            let started = Instant::now();
+
+            println!("Streaming aktif (Headless Direct TCP)! Cek WhatsApp Web ('Unity Video Capture').");
+            println!("Tekan Ctrl+C di terminal ini untuk berhenti.");
+
+            // 4. Kirim frame ke Shared Memory UnityCapture
+            while !STOP.load(Ordering::SeqCst) {
+                match ffmpeg_out.read_exact(&mut frame) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                        eprintln!("FFmpeg berhenti: stdout EOF (stream H.264 terputus).");
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("FFmpeg berhenti: gagal membaca frame: {e}");
+                        break;
+                    }
+                }
+                if STOP.load(Ordering::SeqCst) {
                     break;
                 }
-                Err(e) => {
-                    eprintln!("FFmpeg berhenti: gagal membaca frame: {e}");
-                    break;
+                if frame_count == 0 {
+                    attempt = 0;
+                }
+
+                WaitForSingleObject(h_mutex, INFINITE);
+
+                (*header).max_size = MAX_SHARED_IMAGE_SIZE as u32;
+                (*header).width = WIDTH as i32;
+                (*header).height = HEIGHT as i32;
+                (*header).stride = WIDTH as i32;
+                (*header).format = 0; // RGBA32
+                (*header).resize_mode = 1; // 1 = RESIZEMODE_LINEAR (auto-resize mengikuti permintaan browser)
+                (*header).mirror_mode = 0;
+                (*header).timeout = 1000;
+
+                ptr::copy_nonoverlapping(frame.as_ptr(), pixel_buf, FRAME_BYTES);
+
+                ReleaseMutex(h_mutex);
+                SetEvent(h_sent);
+                WaitForSingleObject(h_want, 0);
+
+                frame_count += 1;
+                if frame_count == 1 {
+                    println!("Frame pertama berhasil dikirim ke Unity Video Capture!");
+                } else if frame_count % 60 == 0 {
+                    let secs = started.elapsed().as_secs_f64().max(0.001);
+                    println!(
+                        "Frame ke-{} terkirim ({:.1} fps).",
+                        frame_count,
+                        frame_count as f64 / secs
+                    );
                 }
             }
+
             if STOP.load(Ordering::SeqCst) {
                 break;
             }
 
-            WaitForSingleObject(h_mutex, INFINITE);
-
-            (*header).max_size = MAX_SHARED_IMAGE_SIZE as u32;
-            (*header).width = WIDTH as i32;
-            (*header).height = HEIGHT as i32;
-            (*header).stride = WIDTH as i32;
-            (*header).format = 0; // RGBA32
-            (*header).resize_mode = 1; // 1 = RESIZEMODE_LINEAR (auto-resize mengikuti permintaan browser)
-            (*header).mirror_mode = 0;
-            (*header).timeout = 1000;
-
-            ptr::copy_nonoverlapping(frame.as_ptr(), pixel_buf, FRAME_BYTES);
-
-            ReleaseMutex(h_mutex);
-            SetEvent(h_sent);
-            WaitForSingleObject(h_want, 0);
-
-            frame_count += 1;
-            if frame_count == 1 {
-                println!("Frame pertama berhasil dikirim ke Unity Video Capture!");
-            } else if frame_count % 60 == 0 {
-                let secs = started.elapsed().as_secs_f64().max(0.001);
-                println!(
-                    "Frame ke-{} terkirim ({:.1} fps).",
-                    frame_count,
-                    frame_count as f64 / secs
-                );
-            }
-        }
-
-        if !STOP.load(Ordering::SeqCst) {
             eprintln!("Stream berhenti.");
+            stop_children(&adb, &device);
+            wait_reconnect(&mut attempt, 2);
         }
 
-        stop_children(&adb, &device);
+        if STOP.load(Ordering::SeqCst) {
+            eprintln!("Dihentikan oleh Ctrl+C.");
+        }
+
+        if let Some(device) = active_device.as_deref() {
+            stop_children(&adb, device);
+        }
+
         UnmapViewOfFile(view);
         CloseHandle(h_map);
         CloseHandle(h_want);
