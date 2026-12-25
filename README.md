@@ -42,6 +42,8 @@
 5. Launch **`cam_adb`** from the Start Menu.
 6. Select **`cam_adb Camera`** in your browser, Zoom, Discord, OBS, or any other webcam app.
 
+> **Note:** Because this project is open-source and not commercially code-signed, Windows may show an *"Unknown Publisher"* warning when running `cam_adb_setup.exe`. You can inspect the full source code in this repository or verify the file hash before installing.
+
 ## Project Structure
 
 ## Project Structure
