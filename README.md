@@ -14,6 +14,7 @@
     <img src="https://img.shields.io/badge/Built%20with-Rust-B7410E?style=flat-square&logo=rust" alt="Built with Rust" />
     <img src="https://img.shields.io/badge/Driver-CamAdbFilter-success?style=flat-square" alt="Custom Driver" />
     <img src="https://img.shields.io/github/downloads/reii5/cam_adbrust/total?style=flat-square&color=orange" alt="Downloads" />
+    <img src="https://img.shields.io/github/license/reii5/cam_adbrust?style=flat-square" alt="License" />
   </p>
 </div>
 
@@ -52,3 +53,7 @@ cam_adbrust/
 ├── build_installer.ps1 # Automated installer build script
 ├── Cargo.toml
 └── README.md
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
