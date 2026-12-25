@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.ico" alt="cam_adb Logo" width="128" height="128" />
+  <img src="assets/icon.png" alt="cam_adb Logo" width="128" height="128" />
   <h1>cam_adb</h1>
   <p>
     <strong>Lightweight Windows virtual webcam utility written in Rust</strong><br />
