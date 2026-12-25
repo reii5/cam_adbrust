@@ -44,6 +44,8 @@
 
 ## Project Structure
 
+## Project Structure
+
 ```text
 cam_adbrust/
 ├── assets/             # Application icons (icon.ico, icon.png)
@@ -52,8 +54,13 @@ cam_adbrust/
 ├── build.rs            # Windows version resource & icon embedding
 ├── build_installer.ps1 # Automated installer build script
 ├── Cargo.toml
+├── LICENSE
 └── README.md
+```
 
+## License
+
+This project is licensed under the [MIT License](LICENSE).
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
