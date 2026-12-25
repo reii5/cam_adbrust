@@ -1,7 +1,5 @@
 /target
 /target_fast
 /dist
-/*.zip/target
-/target_fast
-/dist
+/dist_installer
 /*.zip

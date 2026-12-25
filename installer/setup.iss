@@ -29,14 +29,18 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "startup"; Description: "Run at startup"; GroupDescription: "Additional options:"; Flags: unchecked
 
+[InstallDelete]
+Type: files; Name: "{app}\UnityCaptureFilter32.dll"
+Type: files; Name: "{app}\UnityCaptureFilter64.dll"
+
 [Files]
 Source: "..\dist\cam_adb.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\adb.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\AdbWinApi.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\AdbWinUsbApi.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\scrcpy-server"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\UnityCaptureFilter32.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
-Source: "..\dist\UnityCaptureFilter64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "..\dist\CamAdbFilter32.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "..\dist\CamAdbFilter64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\dist\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -47,10 +51,10 @@ Name: "{autoprograms}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: startup
 
 [Run]
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\UnityCaptureFilter32.dll"""; StatusMsg: "Registering UnityCaptureFilter32.dll..."; Flags: runhidden waituntilterminated
-Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\UnityCaptureFilter64.dll"""; StatusMsg: "Registering UnityCaptureFilter64.dll..."; Flags: runhidden waituntilterminated
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\CamAdbFilter32.dll"""; StatusMsg: "Registering CamAdbFilter32.dll..."; Flags: runhidden waituntilterminated
+Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\CamAdbFilter64.dll"""; StatusMsg: "Registering CamAdbFilter64.dll..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\UnityCaptureFilter32.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregUnityCapture32"
-Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\UnityCaptureFilter64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregUnityCapture64"
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\CamAdbFilter32.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregCamAdb32"
+Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\CamAdbFilter64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregCamAdb64"

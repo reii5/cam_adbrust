@@ -811,10 +811,10 @@ fn main() {
     };
     let scrcpy_ver = detect_scrcpy_version(&scrcpy_server);
 
-    let mutex_name = CString::new("UnityCapture_Mutx").unwrap();
-    let event_want_name = CString::new("UnityCapture_Want").unwrap();
-    let event_sent_name = CString::new("UnityCapture_Sent").unwrap();
-    let mem_name = CString::new("UnityCapture_Data").unwrap();
+    let mutex_name = CString::new("CamAdb_Mutx").unwrap();
+    let event_want_name = CString::new("CamAdb_Want").unwrap();
+    let event_sent_name = CString::new("CamAdb_Sent").unwrap();
+    let mem_name = CString::new("CamAdb_Data").unwrap();
 
     let (h_mutex, h_want, h_sent, h_map, view, sm) = unsafe {
         let h_mutex: HANDLE = CreateMutexA(ptr::null(), 0, mutex_name.as_ptr() as *const u8);
